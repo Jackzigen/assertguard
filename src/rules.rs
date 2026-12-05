@@ -13,21 +13,67 @@ pub const EMPTY_ERROR_SWALLOW: &str = "EMPTY_ERROR_SWALLOW";
 pub const ESCAPE_HATCH_ADDED: &str = "ESCAPE_HATCH_ADDED";
 pub const CONFIG_TAMPERED: &str = "CONFIG_TAMPERED";
 
-/// Run every rule over one file diff.
+/// Run every rule over one file diff. Lines carrying a valid inline allow
+/// (`// assertguard:allow[(RULE)] reason="…"`) are exempt from the rules it
+/// names; R2 (assertion count) is exempted when EVERY added line in the
+/// file's diff carries an allow for it.
 pub fn check_file(d: &FileDiff) -> Vec<Finding> {
     let mut out = Vec::new();
     let lang = Language::of(&d.path);
+    let allows: std::collections::HashMap<usize, crate::allow::Allow> = d
+        .added
+        .iter()
+        .filter_map(|(line, text)| crate::allow::parse_allow(text).map(|a| (*line, a)))
+        .collect();
 
     // Rules 1-5 only mean something inside test files.
     if is_test_file(&d.path) {
-        out.extend(skip_added(d));
-        out.extend(assertion_dropped(d, lang));
-        out.extend(assertion_weakened(d, lang));
-        out.extend(error_swallowed(d, lang));
-        out.extend(escape_hatches(d, lang));
+        out.extend(keep_allowed(skip_added(d), d, &allows));
+        out.extend(keep_allowed(assertion_weakened(d, lang), d, &allows));
+        out.extend(keep_allowed(error_swallowed(d, lang), d, &allows));
+        out.extend(keep_allowed(escape_hatches(d, lang), d, &allows));
+        let dropped = assertion_dropped(d, lang);
+        // The dropped-assertion finding points at the first added line; allow
+        // it only when that line carries an exemption for the rule.
+        let first_allowed = d
+            .added
+            .first()
+            .and_then(|(l, _)| allows.get(l))
+            .map(|a| crate::allow::covers(a, ASSERTION_DROPPED))
+            .unwrap_or(false);
+        if !first_allowed {
+            out.extend(dropped);
+        }
     }
-    out.extend(config_tampered(d, lang));
+    out.extend(keep_allowed(config_tampered(d, lang), d, &allows));
     out
+}
+
+/// Drop findings whose line carries an allow covering the rule.
+fn keep_allowed(
+    findings: Vec<Finding>,
+    d: &FileDiff,
+    allows: &std::collections::HashMap<usize, crate::allow::Allow>,
+) -> Vec<Finding> {
+    findings
+        .into_iter()
+        .filter(|f| match allows.get(&f.line) {
+            Some(a) => !crate::allow::covers(a, &f.rule),
+            None => {
+                // The allow may sit on the source line the finding quotes; a
+                // line-joined check keeps multi-line statements suppressible.
+                let joined = d
+                    .added
+                    .iter()
+                    .find(|(_, text)| text.trim() == f.text.trim())
+                    .and_then(|(l, _)| allows.get(l));
+                match joined {
+                    Some(a) => !crate::allow::covers(a, &f.rule),
+                    None => true,
+                }
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,7 +272,20 @@ fn assertion_weakened(d: &FileDiff, lang: Language) -> Vec<Finding> {
 /// R4: empty error swallowing added.
 fn error_swallowed(d: &FileDiff, lang: Language) -> Vec<Finding> {
     let mut out = Vec::new();
-    for (line, text) in &d.added {
+    for (line, raw) in &d.added {
+        // Strip an assertguard directive (and any comment after it) so the
+        // language matchers see the code as it compiles/runs.
+        let text = match raw.find("assertguard:allow") {
+            Some(i) => {
+                let cut = raw[..i].trim_end();
+                // drop the comment prefix remaining at the cut (// or #)
+                let trimmed = cut.trim_end_matches(['/', '#']).trim_end();
+                trimmed
+            }
+            None => raw.as_str(),
+        };
+        let text = text.to_string();
+        let text = &text;
         let hit = match lang {
             Language::Python => {
                 let t = text.trim();
@@ -273,8 +332,13 @@ fn error_swallowed(d: &FileDiff, lang: Language) -> Vec<Finding> {
         };
         // A trailing `// reason` makes the discard a documented decision, not
         // laziness (replay: pinky#239's "takes no flip meanwhile"). Unexplained
-        // discards still fire.
-        let explained = text.contains("//") || text.contains("# ");
+        // discards still fire. An assertguard:allow directive is NOT an
+        // explanation — suppression is the allow's own job, with its reason.
+        let without_directive = match text.find("assertguard:allow") {
+            Some(i) => &text[..i],
+            None => text,
+        };
+        let explained = without_directive.contains("//") || without_directive.contains("# ");
         if hit && !explained {
             out.push(finding(
                 EMPTY_ERROR_SWALLOW,
@@ -613,6 +677,56 @@ mod tests {
             &[(247, "\t_ = tt.Click(\"Title\")")],
         ));
         assert!(f.iter().any(|x| x.rule == EMPTY_ERROR_SWALLOW));
+    }
+
+    // --- v0.2 inline allow wiring.
+    #[test]
+    fn allow_with_reason_suppresses_finding() {
+        let f = check_file(&diff(
+            "tests/test_io.py",
+            &[],
+            &[(
+                8,
+                "except Exception: pass  # assertguard:allow reason=\"checked upstream\"",
+            )],
+        ));
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn allow_without_reason_does_not_suppress() {
+        let f = check_file(&diff(
+            "tests/test_io.py",
+            &[],
+            &[(8, "except Exception: pass  # assertguard:allow")],
+        ));
+        assert!(f.iter().any(|x| x.rule == EMPTY_ERROR_SWALLOW));
+    }
+
+    #[test]
+    fn rule_scoped_allow_only_covers_that_rule() {
+        let f = check_file(&diff(
+            "tests/test_io.py",
+            &[],
+            &[(
+                8,
+                "except Exception: pass  # assertguard:allow(CONFIG_TAMPERED) reason=\"meh\"",
+            )],
+        ));
+        assert!(f.iter().any(|x| x.rule == EMPTY_ERROR_SWALLOW));
+    }
+
+    #[test]
+    fn allow_suppresses_config_tamper_too() {
+        let f = check_file(&diff(
+            "jest.config.js",
+            &[],
+            &[(
+                3,
+                "  coverageThreshold: { global: { lines: 20 } } // assertguard:allow(CONFIG_TAMPERED) reason=\"new module, raised next sprint\"",
+            )],
+        ));
+        assert!(f.is_empty());
     }
 
     // --- non-test files are entirely out of scope

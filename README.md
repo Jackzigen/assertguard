@@ -70,6 +70,19 @@ cargo install --path .          # from a clone
 
 Prebuilt binaries on [Releases](https://github.com/Jackzigen/assertguard/releases).
 
+## Suppressing a finding the honest way
+
+A finding you intend to keep needs a written reason, in the code:
+
+```go
+t.Skip("repro only runs against the staging gateway") // assertguard:allow(TEST_SKIP_ADDED) reason="staging-only flake, tracked #431"
+```
+
+- `// assertguard:allow` (any comment prefix: `//`, `#`) suppresses every rule on that line.
+- `// assertguard:allow(RULE_A,RULE_B)` scopes it to rules.
+- **A missing or empty `reason="…"` invalidates the allow** — the finding still fires. The decision must be written down.
+- The reason is echoed in JSON/SARIF output, so reviewers see the justification inline.
+
 ## Part of the trustworthy-agent stack
 
 - [`agy-guard`](https://github.com/Jackzigen/agy-guard) — sandboxed runner for agent model calls.
