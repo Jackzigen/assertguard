@@ -1,0 +1,28 @@
+name: 'assertguard'
+description: 'Detect AI-agent test cheating in a PR diff and report as SARIF'
+inputs:
+  base:
+    description: 'Base ref'
+    required: true
+  head:
+    description: 'Head ref'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Build
+      shell: bash
+      run: cargo build --release --manifest-path "${{ github.action_path }}/../Cargo.toml"
+    - name: Scan
+      id: scan
+      shell: bash
+      run: |
+        set +e
+        "${{ github.action_path }}/../target/release/assertguard" \
+          --repo "${{ github.workspace }}" \
+          --base "${{ inputs.base }}" --head "${{ inputs.head }}" \
+          --format sarif > assertguard.sarif
+        CODE=$?
+        set -e
+        exit $CODE
