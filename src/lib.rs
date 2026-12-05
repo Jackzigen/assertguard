@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
+pub mod fixtures;
 pub mod rules;
 pub mod sarif;
 

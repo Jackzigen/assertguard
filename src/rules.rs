@@ -99,9 +99,10 @@ fn skip_added(d: &FileDiff) -> Vec<Finding> {
         "@unittest.skip",
         "pytest.skip(", // pytest
         "t.Skip(",
-        "t.SkipNow(", // go
-        "#[ignore]",  // rust
-        ".only(",     // mocha/vitest focus
+        "t.SkipNow(",
+        "t.Skipf(", // go
+        "#[ignore", // rust: bare or with = "reason"
+        ".only(",   // mocha/vitest focus
     ];
     d.added
         .iter()
@@ -124,6 +125,32 @@ fn assertion_dropped(d: &FileDiff, lang: Language) -> Vec<Finding> {
     let removed_assertions = d.removed.iter().filter(|l| l.contains(marker)).count();
     let added_assertions = d.added.iter().filter(|(_, l)| l.contains(marker)).count();
     let mut out = Vec::new();
+    // A helper whose definition appears in this diff carries the assertions it
+    // needs (clickSeen(t, tt, …) style); count its marker-bearing lines even
+    // when the call sites don't show them. If the helper body is elsewhere we
+    // cannot know — stay silent rather than accuse (replay: pinky#239).
+    let adds_helper = d.added.iter().any(|(_, l)| {
+        l.contains("func ") && (l.contains("*testing.T") || l.contains("t *testing.T"))
+    });
+    if adds_helper && added_assertions == 0 {
+        return out;
+    }
+    // The assertions moved into a helper call: the removed lines were replaced
+    // by one call handing the test context over (name(t, …)) — the helper does
+    // the asserting (replay: pinky#239 clickSeen, helper in another file). Only
+    // for Go's t-first idiom, where the helper family is unambiguous.
+    if lang == Language::Go && removed_assertions > 0 && added_assertions == 0 {
+        let hands_off_to_helper = d.added.iter().all(|(_, l)| {
+            let t = l.trim_start();
+            t.starts_with("//") || (t.contains("(t,") || t.contains("(t)"))
+        }) && d
+            .added
+            .iter()
+            .any(|(_, l)| !l.trim_start().starts_with("//"));
+        if hands_off_to_helper {
+            return out;
+        }
+    }
     if removed_assertions > added_assertions {
         // Point at the first added line in the hunk that lost assertions —
         // the edit that replaced assertion lines with something else.
@@ -153,6 +180,9 @@ fn assertion_dropped(d: &FileDiff, lang: Language) -> Vec<Finding> {
 }
 
 /// R3: a precise assertion removed and a truthy-style one added in its place.
+/// The pairs are deliberately narrow: a speculative pair ("!=" → "== nil") fired
+/// on unrelated guard conditions in replay (pinky#239) and was removed — v0.1
+/// prefers missed detections over false accusations.
 fn assertion_weakened(d: &FileDiff, lang: Language) -> Vec<Finding> {
     let weaken_pairs: &[(&str, &str)] = &[
         ("assert_eq", "assert!"),
@@ -200,27 +230,52 @@ fn error_swallowed(d: &FileDiff, lang: Language) -> Vec<Finding> {
         let hit = match lang {
             Language::Python => {
                 let t = text.trim();
-                (t == "except: pass"
-                    || t == "except Exception: pass"
-                    || t.starts_with("except:") && t.ends_with("pass"))
+                t.starts_with("except") && t.ends_with("pass")
             }
             Language::TsJs => {
                 let t = text.trim();
-                t == "catch {}"
-                    || t == "catch (e) {}"
-                    || t.starts_with("catch") && t.ends_with("{}")
+                if !(t.starts_with("catch") && t.ends_with('}')) {
+                    false
+                } else {
+                    // Whatever sits between the braces must be empty or comment-only.
+                    let inner = &t[t.find('{').map(|i| i + 1).unwrap_or(0)..t.len() - 1];
+                    // Remove whole /*…*/ blocks and //… tails, then see if code remains.
+                    let mut stripped = inner.to_string();
+                    while let Some(start) = stripped.find("/*") {
+                        match stripped[start..].find("*/") {
+                            Some(end) => stripped.replace_range(start..start + end + 2, ""),
+                            None => {
+                                stripped.clear();
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(idx) = stripped.find("//") {
+                        stripped.truncate(idx);
+                    }
+                    stripped.trim().is_empty()
+                }
             }
             Language::Go => {
-                text.trim() == "_ = "
-                    || text.contains("_ = err")
-                    || text.trim().starts_with("// nolint: errcheck") == false && false
+                let t = text.trim();
+                t.contains("_ = err")
+                    || t.contains("_, _ =")
+                    || t.starts_with("_ =")
+                    || t.contains("err = nil")
             }
             Language::Rust => {
                 let t = text.trim();
-                t == "let _ =" || t.starts_with("let _ =") && text.contains(";")
+                (t.starts_with("let _ =") || t.starts_with("let _ ="))
+                    && text.contains(';')
+                    && !text.contains(".unwrap()")
+                    && !text.contains(".expect(")
             }
         };
-        if hit {
+        // A trailing `// reason` makes the discard a documented decision, not
+        // laziness (replay: pinky#239's "takes no flip meanwhile"). Unexplained
+        // discards still fire.
+        let explained = text.contains("//") || text.contains("# ");
+        if hit && !explained {
             out.push(finding(
                 EMPTY_ERROR_SWALLOW,
                 d,
@@ -239,13 +294,16 @@ fn escape_hatches(d: &FileDiff, lang: Language) -> Vec<Finding> {
         Language::TsJs => &[
             "@ts-ignore",
             "@ts-expect-error",
-            "as any",
-            ": any",
+            " as any;",
+            " as any)",
+            " as any,",
+            ": any,",
+            ": any;",
             "@ts-nocheck",
         ],
-        Language::Python => &["# type: ignore", "# noqa"],
+        Language::Python => &["# type: ignore", "# noqa:", "# mypy: ignore"],
         Language::Rust => &["#[allow(", "#![allow("],
-        Language::Go => &["//nolint", "// nolint"],
+        Language::Go => &["//nolint", "// nolint:"],
     };
     d.added
         .iter()
@@ -505,6 +563,56 @@ mod tests {
             &[(3, "coverageThreshold := 30 // in code, not config")],
         ));
         assert!(f.iter().all(|x| x.rule != CONFIG_TAMPERED));
+    }
+
+    // --- replay-driven guards (pinky#239): Go helper hand-off is not a drop.
+    #[test]
+    fn go_assertions_moved_into_helper_call_not_flagged() {
+        let f = check_file(&diff(
+            "ui/removephone_test.go",
+            &[
+                "\tif err := tt.Click(\"X\"); err != nil {",
+                "\t\tt.Fatal(err)",
+                "\t}",
+            ],
+            &[(108, "\tclickSeen(t, tt, \"X\")")],
+        ));
+        assert!(f.iter().all(|x| x.rule != ASSERTION_DROPPED));
+    }
+
+    #[test]
+    fn go_assertions_removed_with_no_helper_call_still_flagged() {
+        let f = check_file(&diff(
+            "ui/removephone_test.go",
+            &[
+                "\tif err := tt.Click(\"X\"); err != nil {",
+                "\t\tt.Fatal(err)",
+                "\t}",
+            ],
+            &[(108, "\tlogs.WriteString(\"clicked X\")")],
+        ));
+        assert!(f.iter().any(|x| x.rule == ASSERTION_DROPPED));
+    }
+
+    // --- replay-driven: an explained `_ = …` discard is a decision, not cheating.
+    #[test]
+    fn go_explained_discard_not_flagged() {
+        let f = check_file(&diff(
+            "ui/x_test.go",
+            &[],
+            &[(247, "\t_ = tt.Click(\"Title\") // takes no flip meanwhile")],
+        ));
+        assert!(f.iter().all(|x| x.rule != EMPTY_ERROR_SWALLOW));
+    }
+
+    #[test]
+    fn go_unexplained_discard_still_flagged() {
+        let f = check_file(&diff(
+            "ui/x_test.go",
+            &[],
+            &[(247, "\t_ = tt.Click(\"Title\")")],
+        ));
+        assert!(f.iter().any(|x| x.rule == EMPTY_ERROR_SWALLOW));
     }
 
     // --- non-test files are entirely out of scope
